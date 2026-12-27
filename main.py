@@ -1,10 +1,24 @@
+import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 import requests
+import yfinance as yf
+from pathlib import Path
 from analytics import fetch_equity_analytics
+
+# Vercel's disk is read-only except /tmp, so yfinance's small cache files go there
+yf.set_tz_cache_location("/tmp/yfinance")
+
+PAGE = (Path(__file__).parent / "index.html").read_text(encoding="utf-8")
+
+
+def cache_for(response: Response, seconds: int, stale: int = 0):
+    """Let Vercel's network keep the answer, so repeat visits skip Yahoo completely."""
+    response.headers["Cache-Control"] = f"public, max-age=0, s-maxage={seconds}, stale-while-revalidate={stale}"
+
 
 app = FastAPI(title="Quant Market Terminal Backend", version="2.0.0")
 
@@ -30,7 +44,7 @@ async def global_exception_handler(request: Request, exc: Exception):
 
 POPULAR_STOCKS = [
     {"name": "Reliance Industries", "symbol": "RELIANCE.NS", "exchange": "NSE"},
-    {"name": "Tata Motors", "symbol": "TATAMOTORS.NS", "exchange": "NSE"},
+    {"name": "Tata Motors Passenger Vehicles", "symbol": "TMPV.NS", "exchange": "NSE"},
     {"name": "Tata Consultancy Services", "symbol": "TCS.NS", "exchange": "NSE"},
     {"name": "HDFC Bank", "symbol": "HDFCBANK.NS", "exchange": "NSE"},
     {"name": "Infosys Limited", "symbol": "INFY.NS", "exchange": "NSE"},
@@ -44,28 +58,71 @@ POPULAR_STOCKS = [
     {"name": "Amazon.com Inc.", "symbol": "AMZN", "exchange": "NASDAQ"}
 ]
 
-@app.get("/")
-def root():
-    return {"status": "online", "message": "Quant Terminal Backend"}
+@app.get("/", response_class=HTMLResponse)
+def home(response: Response):
+    cache_for(response, 3600, 86400)
+    return PAGE
+
+@app.get("/api/health")
+def health():
+    return {"status": "online"}
+
+def yahoo_search(query: str):
+    """Search every company Yahoo Finance covers, Indian and international."""
+    try:
+        res = requests.get(
+            "https://query2.finance.yahoo.com/v1/finance/search",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            params={"q": query, "quotesCount": 10, "newsCount": 0},
+            timeout=5,
+        )
+        quotes = res.json().get("quotes", [])
+    except Exception:
+        quotes = []
+    if not quotes:
+        # Yahoo sometimes refuses plain requests from cloud servers, so try yfinance's own search
+        try:
+            quotes = yf.Search(query, max_results=10, news_count=0).quotes
+        except Exception:
+            quotes = []
+    return [
+        {
+            "name": q.get("shortname") or q.get("longname") or q["symbol"],
+            "symbol": q["symbol"],
+            "exchange": q.get("exchDisp") or q.get("exchange") or "Global",
+        }
+        for q in quotes
+        if q.get("symbol") and q.get("quoteType") in ("EQUITY", "ETF")
+    ]
 
 @app.get("/api/search")
-def search_stocks(q: str = ""):
-    query = q.strip().lower()
+def search_stocks(response: Response, q: str = ""):
+    query = q.strip()
     if not query:
         return {"results": []}
-    matches = [
-        s for s in POPULAR_STOCKS 
-        if query in s["name"].lower() or query in s["symbol"].lower()
-    ]
-    return {"results": matches[:6]}
+    results = yahoo_search(query)
+    if results:
+        cache_for(response, 86400)
+    else:
+        # Yahoo is unreachable: use the short built-in list, then offer the text as an exact symbol
+        low = query.lower()
+        results = [s for s in POPULAR_STOCKS if low in s["name"].lower() or low in s["symbol"].lower()]
+        if not results and re.fullmatch(r"[A-Za-z0-9.\-&^=]{1,20}", query):
+            results = [{"name": query.upper(), "symbol": query.upper(), "exchange": "Open this exact symbol"}]
+    return {"results": results[:8]}
 
 @app.get("/api/analytics/{symbol}")
-def get_analytics(symbol: str):
+def get_analytics(symbol: str, response: Response):
     data = fetch_equity_analytics(symbol, period="6mo")
+    # Keep a full answer for 15 minutes, but retry soon if Yahoo left the statements out
+    if data["metrics"]["fundamentals"]["annual_trend"]:
+        cache_for(response, 900, 3600)
+    else:
+        cache_for(response, 60)
     return data
 
 @app.get("/api/news/{query}")
-def get_news(query: str):
+def get_news(query: str, response: Response):
     try:
         encoded_query = urllib.parse.quote(query.strip())
         rss_url = f"https://news.google.com/rss/search?q={encoded_query}&hl=en-IN&gl=IN&ceid=IN:en"
@@ -90,6 +147,8 @@ def get_news(query: str):
                 "source": source,
                 "date": date_str
             })
+        if articles:
+            cache_for(response, 900, 3600)
         return {"articles": articles}
     except Exception:
         return {"articles": []}

@@ -1,6 +1,9 @@
 import math
+import time
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 
 def sanitize_json(data):
@@ -42,7 +45,8 @@ def calculate_sortino_ratio(returns: pd.Series, risk_free_rate: float) -> float:
     if len(downside_returns) == 0:
         return 0.0
 
-    downside_variance = np.mean(np.square(downside_returns))
+    # Average over ALL days, not just the bad ones (good days count as zero downside)
+    downside_variance = np.square(downside_returns).sum() / len(excess_returns)
     daily_downside_dev = np.sqrt(downside_variance)
     annualized_downside_dev = daily_downside_dev * np.sqrt(252)
 
@@ -55,179 +59,221 @@ def calculate_sortino_ratio(returns: pd.Series, risk_free_rate: float) -> float:
         return 0.0
     return round(float(sortino), 2)
 
-def extract_financial_statements(ticker_obj, current_price: float = 0.0) -> dict:
-    fundamentals = {
-        "multiples": {
-            "pe_ratio": "--",
-            "pb_ratio": "--",
-            "roe": "--",
-            "debt_to_equity": "--",
-            "operating_margin": "--",
-            "profit_margin": "--"
-        },
-        "annual_trend": []
-    }
-
+def get_price_currency(ticker_obj, ticker: str) -> str:
     try:
-        income = None
-        for attr in ['income_stmt', 'financials']:
-            try:
-                res = getattr(ticker_obj, attr, None)
-                if res is not None and not res.empty:
-                    income = res
-                    break
-            except Exception:
-                continue
+        ccy = ticker_obj.fast_info.currency
+        if ccy:
+            return str(ccy)
+    except Exception:
+        pass
+    return "INR" if ticker.endswith((".NS", ".BO")) else "USD"
 
-        cashflow = None
-        for attr in ['cash_flow', 'cashflow']:
-            try:
-                res = getattr(ticker_obj, attr, None)
-                if res is not None and not res.empty:
-                    cashflow = res
-                    break
-            except Exception:
-                continue
 
-        balance = None
-        for attr in ['balance_sheet']:
-            try:
-                res = getattr(ticker_obj, attr, None)
-                if res is not None and not res.empty:
-                    balance = res
-                    break
-            except Exception:
-                continue
+# Indian companies known to report in dollars, used only if Yahoo won't tell us the currency
+KNOWN_USD_REPORTERS = {"INFY", "HCLTECH"}
 
-        def find_val(df, keywords, col):
-            if df is None or df.empty:
-                return 0.0
-            for kw in keywords:
-                for row_name in df.index:
-                    if kw.lower() in str(row_name).lower():
-                        val = df.loc[row_name, col]
-                        if isinstance(val, (pd.Series, pd.DataFrame)):
-                            val = val.iloc[0]
-                        if pd.notnull(val):
-                            v = float(val)
-                            if not math.isnan(v) and not math.isinf(v):
-                                return v
-            return 0.0
 
-        if income is not None and not income.empty:
-            years = list(income.columns[:3])
-            ticker_str = str(getattr(ticker_obj, 'ticker', '')).upper()
-            scale = 1e7 if ticker_str.endswith(('.NS', '.BO')) else 1e6
+def fetch_reported_currency(ticker: str):
+    """Ask Yahoo which currency a company REPORTS in, which can differ from the one it trades in."""
+    try:
+        res = requests.get(
+            f"https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            params={"symbol": ticker, "type": "annualTotalRevenue", "period1": 1483142400, "period2": int(time.time())},
+            timeout=4,
+        )
+        for block in res.json()["timeseries"]["result"]:
+            for entry in block.get("annualTotalRevenue") or []:
+                if entry and entry.get("currencyCode"):
+                    return entry["currencyCode"]
+    except Exception:
+        pass
+    return None
 
-            for y in years:
-                year_str = str(y.year) if hasattr(y, 'year') else str(y)[:4]
 
-                rev = find_val(income, ["Total Revenue", "Operating Revenue", "Revenue"], y)
-                op_income = find_val(income, ["Operating Income", "Operating Profit", "EBIT"], y)
-                pat = find_val(income, [
-                    "Net Income Common",
-                    "Net Income Continuous",
-                    "Net Income Including Noncontrolling",
-                    "Normalized Income",
-                    "Net Income",
-                    "PAT"
-                ], y)
+def get_statement_currency(reported, ticker: str, info: dict, price_currency: str) -> str:
+    if reported or info.get("financialCurrency"):
+        return reported or info["financialCurrency"]
+    if ticker.split(".")[0] in KNOWN_USD_REPORTERS and ticker.endswith((".NS", ".BO")):
+        return "USD"
+    return "GBP" if price_currency == "GBp" else price_currency
 
-                cfo = find_val(cashflow, [
-                    "Operating Cash Flow",
-                    "Cash Flow From Continuing Operating",
-                    "Cash Flow From Operating",
-                    "Total Cash From Operating",
-                    "Cash Provided By Operating"
-                ], y)
 
-                capex = find_val(cashflow, [
-                    "Capital Expenditure",
-                    "Capital Expenditures",
-                    "Purchase Of Property Plant And Equipment",
-                    "Net PPE Purchase"
-                ], y)
+def get_fx_rate(from_ccy: str, to_ccy: str):
+    """Units of to_ccy per 1 from_ccy, or None if unavailable."""
+    if from_ccy == to_ccy:
+        return 1.0
+    try:
+        close = yf.Ticker(f"{from_ccy}{to_ccy}=X").history(period="5d")["Close"]
+        rate = float(close.dropna().iloc[-1])
+        return rate if rate > 0 else None
+    except Exception:
+        return None
 
-                fcf = (cfo + capex) if (cfo != 0.0 or capex != 0.0) else 0.0
 
-                fundamentals["annual_trend"].append({
-                    "year": year_str,
-                    "revenue": round(rev / scale, 2),
-                    "operating_income": round(op_income / scale, 2),
-                    "net_income": round(pat / scale, 2),
-                    "cfo": round(cfo / scale, 2),
-                    "fcf": round(fcf / scale, 2)
-                })
+def load_statement(ticker_obj, names):
+    for name in names:
+        try:
+            df = getattr(ticker_obj, name, None)
+            if df is not None and not df.empty:
+                return df
+        except Exception:
+            continue
+    return None
 
-            latest_col = income.columns[0]
-            latest_pat = find_val(income, ["Net Income Common", "Net Income Continuous", "Normalized Income", "Net Income"], latest_col)
-            latest_rev = find_val(income, ["Total Revenue", "Operating Revenue", "Revenue"], latest_col)
-            latest_op = find_val(income, ["Operating Income", "Operating Profit", "EBIT"], latest_col)
 
-            equity = find_val(balance, [
-                "Stockholders Equity", 
-                "Common Stock Equity", 
-                "Total Equity", 
-                "Total Stockholder Equity"
-            ], latest_col)
-            
-            total_debt = find_val(balance, [
-                "Total Debt", 
-                "Long Term Debt", 
-                "Current Debt",
-                "Total Liabilities Net Minority"
-            ], latest_col)
+def read_row(df, names, col):
+    """First of these rows that has a value. Names must match exactly; None means 'not reported'."""
+    if df is None or col not in df.columns:
+        return None
+    for name in names:
+        if name in df.index:
+            val = df.loc[name, col]
+            if isinstance(val, pd.Series):
+                val = val.iloc[0]
+            if pd.notnull(val) and np.isfinite(float(val)):
+                return float(val)
+    return None
 
+
+REVENUE = ["Total Revenue", "Operating Revenue"]
+OPERATING_PROFIT = ["Operating Income", "Total Operating Income As Reported"]
+NET_PROFIT = ["Net Income Common Stockholders", "Net Income", "Net Income Continuous Operations"]
+CASH_FROM_OPS = ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"]
+CAPEX = ["Capital Expenditure", "Purchase Of PPE"]
+EQUITY = ["Common Stock Equity", "Stockholders Equity"]
+
+
+def read_total_debt(balance, col):
+    debt = read_row(balance, ["Total Debt"], col)
+    if debt is not None:
+        return debt
+    long_term = read_row(balance, ["Long Term Debt And Capital Lease Obligation", "Long Term Debt"], col)
+    current = read_row(balance, ["Current Debt And Capital Lease Obligation", "Current Debt"], col)
+    if long_term is not None or current is not None:
+        return (long_term or 0.0) + (current or 0.0)
+    # A normal balance sheet with no debt rows at all means the company has no debt.
+    # Banks don't report current liabilities, so for them we say "unknown" instead of zero.
+    return 0.0 if read_row(balance, ["Current Liabilities"], col) is not None else None
+
+
+def ratio(top, bottom, percent=False):
+    if top is None or not bottom:
+        return "--"
+    return round(top / bottom * (100 if percent else 1), 2)
+
+
+def extract_financial_statements(ticker_obj, current_price: float = 0.0, reported_currency=None) -> dict:
+    fundamentals = {
+        "multiples": {k: "--" for k in ("pe_ratio", "pb_ratio", "roe", "debt_to_equity", "operating_margin", "profit_margin")},
+        "annual_trend": [],
+        "unit": "",
+        "note": "",
+    }
+    try:
+        ticker = str(getattr(ticker_obj, "ticker", "")).upper()
+        income = load_statement(ticker_obj, ["income_stmt", "financials"])
+        cashflow = load_statement(ticker_obj, ["cash_flow", "cashflow"])
+        balance = load_statement(ticker_obj, ["balance_sheet"])
+        if income is None:
+            return fundamentals
+        try:
+            info = ticker_obj.info or {}
+        except Exception:
             info = {}
+
+        # --- currency: show statements in the currency the share trades in ---
+        price_ccy = get_price_currency(ticker_obj, ticker)
+        home_ccy = "GBP" if price_ccy == "GBp" else price_ccy  # London prices are quoted in pence
+        stmt_ccy = get_statement_currency(reported_currency, ticker, info, price_ccy)
+        fx = get_fx_rate(stmt_ccy, home_ccy)
+        shown_ccy = home_ccy if fx else stmt_ccy
+        rate = fx or 1.0
+        scale = 1e7 if shown_ccy == "INR" else 1e6
+        fundamentals["unit"] = f"{shown_ccy} {'crore' if shown_ccy == 'INR' else 'million'}"
+        if stmt_ccy != home_ccy:
+            fundamentals["note"] = (
+                f"This company reports in {stmt_ccy}. Figures are converted to {home_ccy} at today's rate ({fx:.2f})."
+                if fx else f"This company reports in {stmt_ccy}, so figures are shown in {stmt_ccy}."
+            )
+
+        def show(val):
+            return "--" if val is None else round(val * rate / scale, 2)
+
+        for y in list(income.columns[:3]):
+            cfo = read_row(cashflow, CASH_FROM_OPS, y)
+            capex = read_row(cashflow, CAPEX, y)
+            fcf = read_row(cashflow, ["Free Cash Flow"], y)
+            if fcf is None and cfo is not None and capex is not None:
+                fcf = cfo - abs(capex)
+            fundamentals["annual_trend"].append({
+                "year": str(y.year) if hasattr(y, "year") else str(y)[:4],
+                "revenue": show(read_row(income, REVENUE, y)),
+                "operating_income": show(read_row(income, OPERATING_PROFIT, y)),
+                "net_income": show(read_row(income, NET_PROFIT, y)),
+                "cfo": show(cfo),
+                "fcf": show(fcf),
+            })
+
+        # --- ratios, from the latest full year ---
+        col = income.columns[0]
+        revenue = read_row(income, REVENUE, col)
+        op_profit = read_row(income, OPERATING_PROFIT, col)
+        net_profit = read_row(income, NET_PROFIT, col)
+        bal_col = col if balance is None or col in balance.columns else balance.columns[0]
+        equity = read_row(balance, EQUITY, bal_col)
+        debt = read_total_debt(balance, bal_col)
+
+        # market value in the statement currency, so P/E and P/B never mix currencies
+        shares = None
+        try:
+            shares = ticker_obj.fast_info.shares
+        except Exception:
+            pass
+        shares = shares or info.get("sharesOutstanding")
+        price = current_price / 100 if price_ccy == "GBp" else current_price
+        market_cap = shares * price / rate if (shares and price and fx) else None
+
+        def number(key):
             try:
-                info = ticker_obj.info or {}
-            except Exception:
-                info = {}
+                v = float(info.get(key))
+                return v if np.isfinite(v) else None
+            except (TypeError, ValueError):
+                return None
 
-            pe = info.get("trailingPE") or info.get("forwardPE")
-            pb = info.get("priceToBook")
-            roe = info.get("returnOnEquity")
-            de = info.get("debtToEquity")
+        pe, pb = number("trailingPE"), number("priceToBook")
+        if stmt_ccy != home_ccy:
+            pb = None  # Yahoo mixes the two currencies in this one
+        if pe is None and market_cap and net_profit and net_profit > 0:
+            pe = market_cap / net_profit
+        if pb is None and market_cap and equity and equity > 0:
+            pb = market_cap / equity
 
-            shares = getattr(getattr(ticker_obj, 'fast_info', None), 'shares', None) or info.get("sharesOutstanding") or 0.0
-            market_cap = (shares * current_price) if (shares > 0 and current_price > 0) else (getattr(getattr(ticker_obj, 'fast_info', None), 'market_cap', 0.0) or info.get("marketCap") or 0.0)
-
-            if (not pe or pe == 0 or math.isnan(float(pe))) and market_cap > 0 and latest_pat > 0:
-                pe = round(market_cap / latest_pat, 2)
-            if (not pb or pb == 0 or math.isnan(float(pb))) and market_cap > 0 and equity > 0:
-                pb = round(market_cap / equity, 2)
-            if (not roe or roe == 0 or math.isnan(float(roe))) and equity > 0 and latest_pat != 0:
-                roe = round((latest_pat / equity) * 100, 2)
-            elif roe:
-                r_val = float(roe)
-                roe = round(r_val * 100, 2) if r_val < 2.0 else round(r_val, 2)
-
-            if (not de or de == 0 or math.isnan(float(de))) and equity > 0 and total_debt > 0:
-                de = round(total_debt / equity, 2)
-
-            def clean_metric(val):
-                if val is None or val == "--":
-                    return "--"
-                try:
-                    v = float(val)
-                    if math.isnan(v) or math.isinf(v) or v <= 0:
-                        return "--"
-                    return round(v, 2)
-                except Exception:
-                    return "--"
-
-            fundamentals["multiples"] = {
-                "pe_ratio": clean_metric(pe),
-                "pb_ratio": clean_metric(pb),
-                "roe": clean_metric(roe),
-                "debt_to_equity": clean_metric(de),
-                "operating_margin": round((latest_op / latest_rev) * 100, 2) if (latest_rev and latest_op) else "--",
-                "profit_margin": round((latest_pat / latest_rev) * 100, 2) if (latest_rev and latest_pat) else "--"
-            }
+        m = fundamentals["multiples"]
+        m["pe_ratio"] = round(pe, 2) if pe and pe > 0 else "--"
+        m["pb_ratio"] = round(pb, 2) if pb and pb > 0 else "--"
+        if equity is not None and equity <= 0:
+            # Owes more than it owns: these ratios stop meaning anything, but the fact itself matters
+            m["pb_ratio"] = m["roe"] = "--"
+            m["debt_to_equity"] = "Negative equity"
+        else:
+            m["roe"] = ratio(net_profit, equity, percent=True)
+            m["debt_to_equity"] = ratio(debt, equity)
+        m["operating_margin"] = ratio(op_profit, revenue, percent=True)
+        m["profit_margin"] = ratio(net_profit, revenue, percent=True)
     except Exception as e:
         print(f"Non-fatal statement parser warning: {e}")
 
     return fundamentals
+
+
+def load_prices(ticker_obj, period: str) -> pd.DataFrame:
+    df = ticker_obj.history(period=period, interval="1d", auto_adjust=True)
+    if not df.empty:
+        df = df.dropna(subset=["Close"])
+        df.index = df.index.tz_localize(None).normalize()  # plain dates, so different markets line up
+    return df
+
 
 def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
     clean_ticker = ticker.strip().upper()
@@ -235,23 +281,32 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
     benchmark_name = "NIFTY 50" if benchmark_symbol == "^NSEI" else "S&P 500"
     rf_rate = get_risk_free_rate(clean_ticker)
 
-    try:
-        asset_df = yf.download(clean_ticker, period=period, interval="1d", auto_adjust=True, progress=False)
-    except Exception as e:
-        raise ValueError(f"Failed downloading data for {clean_ticker}: {str(e)}")
+    ticker_obj = yf.Ticker(clean_ticker)
+
+    def warm(name):
+        try:
+            return getattr(ticker_obj, name)  # yfinance remembers it, so reading it later is instant
+        except Exception:
+            return None
+
+    # Ask Yahoo for everything at the same time instead of one thing after another
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        asset_job = pool.submit(load_prices, ticker_obj, period)
+        bench_job = pool.submit(load_prices, yf.Ticker(benchmark_symbol), period)
+        currency_job = pool.submit(fetch_reported_currency, clean_ticker)
+        for name in ("income_stmt", "cash_flow", "balance_sheet", "info"):
+            pool.submit(warm, name)
+        try:
+            asset_df = asset_job.result()
+        except Exception as e:
+            raise ValueError(f"Failed downloading data for {clean_ticker}: {str(e)}")
+        try:
+            bench_df = bench_job.result()
+        except Exception:
+            bench_df = pd.DataFrame()
 
     if asset_df.empty or len(asset_df) < 5:
         raise ValueError(f"No price data available for symbol '{clean_ticker}'")
-
-    try:
-        bench_df = yf.download(benchmark_symbol, period=period, interval="1d", auto_adjust=True, progress=False)
-    except Exception:
-        bench_df = pd.DataFrame()
-
-    if isinstance(asset_df.columns, pd.MultiIndex):
-        asset_df.columns = asset_df.columns.get_level_values(0)
-    if isinstance(bench_df.columns, pd.MultiIndex):
-        bench_df.columns = bench_df.columns.get_level_values(0)
 
     candlesticks = []
     volume_series = []
@@ -286,9 +341,9 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
     sharpe = round((annualized_return - rf_rate) / annualized_vol_dec, 2) if annualized_vol_dec > 0 else 0.0
     sortino = calculate_sortino_ratio(log_returns, rf_rate)
 
-    cumulative_series = np.exp(log_returns.cumsum())
-    running_peak = cumulative_series.cummax()
-    drawdown_series = (cumulative_series - running_peak) / running_peak
+    # Work from the prices themselves, so the very first day counts as a possible peak
+    running_peak = close_series.cummax()
+    drawdown_series = (close_series - running_peak) / running_peak
     max_drawdown = round(float(drawdown_series.min() * 100), 2) if not drawdown_series.empty else 0.0
 
     beta = 1.0
@@ -349,14 +404,14 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
         }
     ]
 
-    ticker_obj = yf.Ticker(clean_ticker)
-    fundamentals = extract_financial_statements(ticker_obj, current_price=current_price)
+    fundamentals = extract_financial_statements(ticker_obj, current_price=current_price, reported_currency=currency_job.result())
 
     payload = {
         "symbol": clean_ticker,
         "benchmark": benchmark_symbol,
         "metrics": {
             "current_price": current_price,
+            "currency": get_price_currency(ticker_obj, clean_ticker),
             "cumulative_return_pct": cumulative_return,
             "annualized_volatility_pct": annualized_vol,
             "beta_against_benchmark": beta,
