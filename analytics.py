@@ -69,10 +69,6 @@ def get_price_currency(ticker_obj, ticker: str) -> str:
     return "INR" if ticker.endswith((".NS", ".BO")) else "USD"
 
 
-# Indian companies known to report in dollars, used only if Yahoo won't tell us the currency
-KNOWN_USD_REPORTERS = {"INFY", "HCLTECH"}
-
-
 def fetch_reported_currency(ticker: str):
     """Ask Yahoo which currency a company REPORTS in, which can differ from the one it trades in."""
     try:
@@ -89,14 +85,6 @@ def fetch_reported_currency(ticker: str):
     except Exception:
         pass
     return None
-
-
-def get_statement_currency(reported, ticker: str, info: dict, price_currency: str) -> str:
-    if reported or info.get("financialCurrency"):
-        return reported or info["financialCurrency"]
-    if ticker.split(".")[0] in KNOWN_USD_REPORTERS and ticker.endswith((".NS", ".BO")):
-        return "USD"
-    return "GBP" if price_currency == "GBp" else price_currency
 
 
 def get_fx_rate(from_ccy: str, to_ccy: str):
@@ -136,12 +124,25 @@ def read_row(df, names, col):
     return None
 
 
-REVENUE = ["Total Revenue", "Operating Revenue"]
 OPERATING_PROFIT = ["Operating Income", "Total Operating Income As Reported"]
 NET_PROFIT = ["Net Income Common Stockholders", "Net Income", "Net Income Continuous Operations"]
 CASH_FROM_OPS = ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"]
 CAPEX = ["Capital Expenditure", "Purchase Of PPE"]
 EQUITY = ["Common Stock Equity", "Stockholders Equity"]
+
+
+def read_revenue(income, col):
+    """Sales after excise duty and similar taxes. Yahoo sometimes leaves "Total Revenue" out."""
+    total = read_row(income, ["Total Revenue"], col)
+    if total is not None:
+        return total
+    gross, cost = read_row(income, ["Gross Profit"], col), read_row(income, ["Cost Of Revenue"], col)
+    if gross is not None and cost is not None:
+        return gross + cost
+    before_tax = read_row(income, ["Operating Revenue"], col)
+    if before_tax is None:
+        return None
+    return before_tax - abs(read_row(income, ["Excise Taxes"], col) or 0.0)
 
 
 def read_total_debt(balance, col):
@@ -163,12 +164,49 @@ def ratio(top, bottom, percent=False):
     return round(top / bottom * (100 if percent else 1), 2)
 
 
+def check_statements(d: dict) -> list:
+    """Spot figures that don't fit together. These rules use only the numbers, so they work for any company."""
+    out = []
+    rev, op, net = d["revenue"], d["op_profit"], d["net_profit"]
+    if rev is not None and rev > 0:
+        if op is not None and op > rev:
+            out.append("Operating profit is higher than revenue, which shouldn't be possible. Treat the margins with care.")
+        prev = d["prev_revenue"]
+        if prev is not None and prev > 0 and (rev > prev * 5 or rev < prev / 5):
+            out.append("Revenue changed more than 5 times in one year. That can be a merger or split, or a data error.")
+        if op is not None and net is not None and net > 0.1 * rev and net > 2 * max(op, 0):
+            out.append("Net profit is far above operating profit, often because of a one-time gain. P/E can look cheaper than it really is.")
+    own, yahoo = d["own_pe"], d["yahoo_pe"]
+    if own and yahoo and own > 0 and yahoo > 0 and not 0.4 <= yahoo / own <= 2.5:
+        out.append(f"P/E is {yahoo:.1f} on recent profit but {own:.1f} on last year's. Either profit moved a lot or one of the figures is off.")
+    elif (yahoo or own or 0) > 300:
+        out.append("P/E is extremely high. Profit is probably close to zero, so P/E isn't very useful here.")
+    assets, liabilities, equity = d["assets"], d["liabilities"], d["total_equity"]
+    if assets and liabilities is not None and equity is not None and abs(assets - liabilities - equity) > 0.02 * abs(assets):
+        out.append("The balance sheet doesn't add up (assets should equal debts plus equity), so P/B, ROE and debt-to-equity may be off.")
+    if d["year_end"] is not None and (pd.Timestamp.now() - pd.Timestamp(d["year_end"]).tz_localize(None)).days > 550:
+        out.append(f"The latest full-year results here are from {pd.Timestamp(d['year_end']):%B %Y}, so the ratios may be out of date.")
+    return out
+
+
+def check_prices(close: pd.Series) -> list:
+    out = []
+    moves = close.pct_change().dropna()
+    if len(moves) and moves.abs().max() > 0.35:
+        day = moves.abs().idxmax()
+        out.append(f"The price moved {moves[day] * 100:+.0f}% in one day ({day:%d %b %Y}). Check whether that was real news or a share split.")
+    if (pd.Timestamp.now().normalize() - close.index[-1]).days > 10:
+        out.append(f"The last price here is from {close.index[-1]:%d %b %Y}. Trading may have stopped, or the symbol may have changed.")
+    return out
+
+
 def extract_financial_statements(ticker_obj, current_price: float = 0.0, reported_currency=None) -> dict:
     fundamentals = {
         "multiples": {k: "--" for k in ("pe_ratio", "pb_ratio", "roe", "debt_to_equity", "operating_margin", "profit_margin")},
         "annual_trend": [],
         "unit": "",
         "note": "",
+        "warnings": [],
     }
     try:
         ticker = str(getattr(ticker_obj, "ticker", "")).upper()
@@ -185,15 +223,20 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
         # --- currency: show statements in the currency the share trades in ---
         price_ccy = get_price_currency(ticker_obj, ticker)
         home_ccy = "GBP" if price_ccy == "GBp" else price_ccy  # London prices are quoted in pence
-        stmt_ccy = get_statement_currency(reported_currency, ticker, info, price_ccy)
+        # Yahoo tells us the reporting currency for each company, so nothing here is company-specific
+        known_ccy = reported_currency or info.get("financialCurrency")
+        stmt_ccy = known_ccy or home_ccy
         fx = get_fx_rate(stmt_ccy, home_ccy)
         shown_ccy = home_ccy if fx else stmt_ccy
         rate = fx or 1.0
         scale = 1e7 if shown_ccy == "INR" else 1e6
         fundamentals["unit"] = f"{shown_ccy} {'crore' if shown_ccy == 'INR' else 'million'}"
-        if stmt_ccy != home_ccy:
+        if not known_ccy:
+            fundamentals["unit"] = "crore, currency not confirmed" if shown_ccy == "INR" else "million, currency not confirmed"
+            fundamentals["note"] = f"Yahoo didn't confirm which currency this company reports in. These amounts may not be in {home_ccy}, and P/E and P/B may be missing."
+        elif stmt_ccy != home_ccy:
             fundamentals["note"] = (
-                f"This company reports in {stmt_ccy}. Figures are converted to {home_ccy} at today's rate ({fx:.2f})."
+                f"This company reports in {stmt_ccy}. Figures are converted to {home_ccy} at today's rate ({fx:.4g})."
                 if fx else f"This company reports in {stmt_ccy}, so figures are shown in {stmt_ccy}."
             )
 
@@ -208,7 +251,7 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
                 fcf = cfo - abs(capex)
             fundamentals["annual_trend"].append({
                 "year": str(y.year) if hasattr(y, "year") else str(y)[:4],
-                "revenue": show(read_row(income, REVENUE, y)),
+                "revenue": show(read_revenue(income, y)),
                 "operating_income": show(read_row(income, OPERATING_PROFIT, y)),
                 "net_income": show(read_row(income, NET_PROFIT, y)),
                 "cfo": show(cfo),
@@ -217,7 +260,7 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
 
         # --- ratios, from the latest full year ---
         col = income.columns[0]
-        revenue = read_row(income, REVENUE, col)
+        revenue = read_revenue(income, col)
         op_profit = read_row(income, OPERATING_PROFIT, col)
         net_profit = read_row(income, NET_PROFIT, col)
         bal_col = col if balance is None or col in balance.columns else balance.columns[0]
@@ -232,7 +275,7 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
             pass
         shares = shares or info.get("sharesOutstanding")
         price = current_price / 100 if price_ccy == "GBp" else current_price
-        market_cap = shares * price / rate if (shares and price and fx) else None
+        market_cap = shares * price / rate if (shares and price and fx and known_ccy) else None
 
         def number(key):
             try:
@@ -244,8 +287,18 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
         pe, pb = number("trailingPE"), number("priceToBook")
         if stmt_ccy != home_ccy:
             pb = None  # Yahoo mixes the two currencies in this one
-        if pe is None and market_cap and net_profit and net_profit > 0:
-            pe = market_cap / net_profit
+        own_pe = market_cap / net_profit if (market_cap and net_profit and net_profit > 0) else None
+        years = list(income.columns)
+        fundamentals["warnings"] = check_statements({
+            "revenue": revenue, "op_profit": op_profit, "net_profit": net_profit,
+            "prev_revenue": read_revenue(income, years[1]) if len(years) > 1 else None,
+            "own_pe": own_pe, "yahoo_pe": pe, "year_end": col,
+            "assets": read_row(balance, ["Total Assets"], bal_col),
+            "liabilities": read_row(balance, ["Total Liabilities Net Minority Interest"], bal_col),
+            "total_equity": read_row(balance, ["Total Equity Gross Minority Interest"], bal_col),
+        })
+        if pe is None:
+            pe = own_pe
         if pb is None and market_cap and equity and equity > 0:
             pb = market_cap / equity
 
@@ -304,6 +357,20 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
             bench_df = bench_job.result()
         except Exception:
             bench_df = pd.DataFrame()
+
+    # Yahoo's BSE price history often has big gaps. If so, use the same company's NSE prices.
+    price_note = ""
+    expected_days = max(len(bench_df), 100)
+    if clean_ticker.endswith(".BO") and len(asset_df) < expected_days * 0.9:
+        try:
+            nse_df = load_prices(yf.Ticker(clean_ticker[:-3] + ".NS"), period)
+        except Exception:
+            nse_df = pd.DataFrame()
+        if len(nse_df) > len(asset_df):
+            asset_df = nse_df
+            price_note = "Yahoo's BSE prices for this company have gaps, so NSE prices are shown."
+    if not price_note and 5 <= len(asset_df) < expected_days * 0.9:
+        price_note = f"Only {len(asset_df)} days of prices are available, so the numbers below may not cover a full 6 months."
 
     if asset_df.empty or len(asset_df) < 5:
         raise ValueError(f"No price data available for symbol '{clean_ticker}'")
@@ -411,6 +478,8 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
         "benchmark": benchmark_symbol,
         "metrics": {
             "current_price": current_price,
+            "warnings": ([price_note] if price_note else []) + check_prices(close_series) + fundamentals["warnings"],
+            "updated_at": pd.Timestamp.now("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"),
             "currency": get_price_currency(ticker_obj, clean_ticker),
             "cumulative_return_pct": cumulative_return,
             "annualized_volatility_pct": annualized_vol,

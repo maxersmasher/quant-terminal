@@ -41,7 +41,7 @@
     <div class="flex flex-wrap items-center gap-2 text-xs text-slate-400">
       <span>Popular:</span>
       <button onclick="selectStock('Reliance Industries', 'RELIANCE.NS')" class="bg-slate-900 border border-slate-800 hover:border-emerald-500 text-slate-300 px-3 py-1 rounded-md transition">Reliance</button>
-      <button onclick="selectStock('Tata Motors', 'TATAMOTORS.NS')" class="bg-slate-900 border border-slate-800 hover:border-emerald-500 text-slate-300 px-3 py-1 rounded-md transition">Tata Motors</button>
+      <button onclick="selectStock('Tata Motors Passenger Vehicles', 'TMPV.NS')" class="bg-slate-900 border border-slate-800 hover:border-emerald-500 text-slate-300 px-3 py-1 rounded-md transition">Tata Motors</button>
       <button onclick="selectStock('Apple Inc.', 'AAPL')" class="bg-slate-900 border border-slate-800 hover:border-emerald-500 text-slate-300 px-3 py-1 rounded-md transition">Apple</button>
       <button onclick="selectStock('NVIDIA Corporation', 'NVDA')" class="bg-slate-900 border border-slate-800 hover:border-emerald-500 text-slate-300 px-3 py-1 rounded-md transition">Nvidia</button>
       <button onclick="selectStock('State Bank of India', 'SBIN.NS')" class="bg-slate-900 border border-slate-800 hover:border-emerald-500 text-slate-300 px-3 py-1 rounded-md transition">SBI</button>
@@ -86,6 +86,8 @@
         <div class="text-[10px] text-slate-500 mt-0.5">Peak-to-floor</div>
       </div>
     </div>
+
+    <div id="dataChecks" class="hidden text-xs rounded-lg border px-4 py-3 space-y-1"></div>
 
     <!-- View Mode Switcher -->
     <div class="flex items-center gap-2 border-b border-slate-800 pb-2">
@@ -174,7 +176,8 @@
         <div class="flex items-center justify-between border-b border-slate-800 pb-3">
           <div>
             <h2 class="text-base font-semibold text-slate-200">Annual Financial Statement Telemetry</h2>
-            <p class="text-xs text-slate-500 mt-0.5">Figures reported in Crores/Millions. Auditing accounting income against cash flow collection.</p>
+            <p id="fundNote" class="hidden text-xs text-amber-400 mt-0.5"></p>
+            <p class="text-xs text-slate-500 mt-0.5">Figures in <span id="fundUnit">Crores/Millions</span>. Auditing accounting income against cash flow collection.</p>
           </div>
           <span class="text-xs font-mono text-emerald-400" id="fundCompanyBadge">RELIANCE.NS</span>
         </div>
@@ -216,7 +219,7 @@
   </div>
 
   <script>
-    const API_BASE_URL = 'https://quant-terminal-9aq7.onrender.com';
+    const API_BASE_URL = ''; // same address as the page
 
     let tvChart = null;
     let candleSeries = null;
@@ -359,28 +362,32 @@
       loadStockData(symbol, name);
     }
 
+    let loadId = 0;
+
     async function loadStockData(symbol, name) {
+      const id = ++loadId; // if the user picks another company meanwhile, ignore this one's answer
       const statusEl = document.getElementById('statusMessage');
       statusEl.className = "text-center text-sm py-2 px-4 rounded-lg bg-slate-900 border border-slate-800 text-slate-400";
-      statusEl.textContent = `Connecting to cloud backend & analyzing ${symbol}... (May take ~20s if server is waking up)`;
+      statusEl.textContent = `Loading ${name}...`;
       statusEl.classList.remove('hidden');
 
+      // News loads on its own, so it never holds up the numbers
+      document.getElementById('newsFeedContainer').innerHTML = '<div class="text-xs text-slate-500 py-4 text-center">Loading latest news stories...</div>';
+      fetch(`${API_BASE_URL}/api/news/${encodeURIComponent(name)}`)
+        .then(r => r.json())
+        .then(d => { if (id === loadId) renderNews(d.articles || []); })
+        .catch(() => { if (id === loadId) renderNews([]); });
+
       try {
-        const [analyticsRes, newsRes] = await Promise.all([
-          fetch(`${API_BASE_URL}/api/analytics/${symbol}`),
-          fetch(`${API_BASE_URL}/api/news/${encodeURIComponent(name)}`)
-        ]);
-
-        const analyticsData = await analyticsRes.json();
-        const newsData = await newsRes.json();
-
-        if (!analyticsRes.ok) throw new Error(analyticsData.detail || `Server error ${analyticsRes.status}`);
-
-        renderData(analyticsData);
-        renderNews(newsData.articles || []);
+        const res = await fetch(`${API_BASE_URL}/api/analytics/${encodeURIComponent(symbol)}`);
+        const data = await res.json();
+        if (id !== loadId) return;
+        if (!res.ok) throw new Error(data.detail || `Server error ${res.status}`);
+        renderData(data);
         statusEl.classList.add('hidden');
       } catch (err) {
-        statusEl.textContent = `Error: ${err.message}`;
+        if (id !== loadId) return;
+        statusEl.textContent = `Couldn't load ${name}: ${err.message}`;
         statusEl.className = "text-center text-sm py-2 px-4 rounded-lg bg-rose-950/40 border border-rose-800 text-rose-300";
       }
     }
@@ -419,7 +426,8 @@
       const m = data.metrics;
       const symbol = data.symbol || '';
       const isIndia = symbol.endsWith('.NS') || symbol.endsWith('.BO');
-      const currency = isIndia ? '₹' : '$';
+      const symbols = { INR: '₹', USD: '$', EUR: '€', GBP: '£', JPY: '¥' };
+      const currency = m.currency ? (symbols[m.currency] || m.currency + ' ') : (isIndia ? '₹' : '$');
 
       document.getElementById('tickerBadge').textContent = `${symbol} (Benchmark: ${data.benchmark || '^NSEI'})`;
       document.getElementById('betaLabel').textContent = `Beta (${data.benchmark || '^NSEI'})`;
@@ -443,11 +451,25 @@
         tvChart.timeScale().fitContent();
       }
 
+      renderChecks(m.warnings || [], m.updated_at);
+
       renderGuide(m.educational_guide || []);
 
       // Cache fundamentals and update tab view
       cachedFundamentals = m.fundamentals || data.fundamentals;
       renderFundamentals(cachedFundamentals);
+    }
+
+    // Results of the automatic data checks, plus where the data came from
+    function renderChecks(warnings, updatedAt) {
+      const box = document.getElementById('dataChecks');
+      box.className = `text-xs rounded-lg border px-4 py-3 space-y-1 ${warnings.length ? 'bg-amber-500/10 border-amber-500/20 text-amber-300' : 'bg-slate-900 border-slate-800 text-slate-400'}`;
+      box.innerHTML = '';
+      const add = (text, cls) => { const p = document.createElement('p'); p.textContent = text; if (cls) p.className = cls; box.append(p); };
+      if (warnings.length) warnings.forEach(w => add('⚠️ ' + w));
+      else add('Automatic checks found nothing unusual in this data.');
+      const when = updatedAt ? new Date(updatedAt).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) : '';
+      add(`Source: Yahoo Finance${when ? ', updated ' + when : ''}. Can contain errors, so check official filings before relying on it.`, 'text-slate-500');
     }
 
     function renderFundamentals(fund) {
@@ -458,6 +480,11 @@
       document.getElementById('valFundPB').textContent = (m.pb_ratio !== undefined && m.pb_ratio !== null) ? m.pb_ratio : '--';
       document.getElementById('valFundROE').textContent = (m.roe !== undefined && m.roe !== null && m.roe !== '--') ? `${m.roe}%` : '--';
       document.getElementById('valFundDE').textContent = (m.debt_to_equity !== undefined && m.debt_to_equity !== null) ? m.debt_to_equity : '--';
+
+      if (fund.unit) document.getElementById('fundUnit').textContent = fund.unit;
+      const noteEl = document.getElementById('fundNote');
+      noteEl.textContent = fund.note || '';
+      noteEl.classList.toggle('hidden', !fund.note);
 
       const rowsEl = document.getElementById('statementRows');
       if (!fund.annual_trend || fund.annual_trend.length === 0) {
@@ -471,7 +498,7 @@
           <td class="p-3">${row.revenue.toLocaleString()}</td>
           <td class="p-3">${row.operating_income.toLocaleString()}</td>
           <td class="p-3 text-emerald-400 font-semibold">${row.net_income.toLocaleString()}</td>
-          <td class="p-3 ${row.cfo >= row.net_income ? 'text-emerald-400 font-semibold' : 'text-amber-400'}">${row.cfo.toLocaleString()}</td>
+          <td class="p-3 ${row.cfo === '--' ? '' : row.cfo >= row.net_income ? 'text-emerald-400 font-semibold' : 'text-amber-400'}">${row.cfo.toLocaleString()}</td>
           <td class="p-3">${row.fcf.toLocaleString()}</td>
         </tr>
       `).join('');

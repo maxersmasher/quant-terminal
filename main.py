@@ -85,6 +85,9 @@ def yahoo_search(query: str):
             quotes = yf.Search(query, max_results=10, news_count=0).quotes
         except Exception:
             quotes = []
+    # If a company is listed on both, show only NSE: Yahoo's BSE price history has gaps
+    symbols = {q.get("symbol") for q in quotes}
+    quotes = [q for q in quotes if not (str(q.get("symbol")).endswith(".BO") and q["symbol"][:-3] + ".NS" in symbols)]
     return [
         {
             "name": q.get("shortname") or q.get("longname") or q["symbol"],
