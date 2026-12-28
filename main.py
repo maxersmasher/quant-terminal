@@ -114,6 +114,17 @@ def get_owners(symbol: str, response: Response):
 def health():
     return {"status": "online"}
 
+# Old names people still type. Search only, no numbers come from here.
+RENAMED = {"zomato": "Eternal Limited"}
+
+def indian_listing_first(results: list) -> list:
+    """"infosys" finds the US-traded share first. If the same company trades on NSE, put that one on top."""
+    if not results:
+        return results
+    first = results[0]["name"].split()[0].strip(",.").lower()
+    home = [r for r in results if r["symbol"].endswith(".NS") and r["name"].split()[0].strip(",.").lower() == first]
+    return home[:1] + [r for r in results if r not in home[:1]]
+
 def yahoo_search(query: str):
     """Search every company Yahoo Finance covers, Indian and international."""
     try:
@@ -150,7 +161,7 @@ def search_stocks(response: Response, q: str = ""):
     query = q.strip()
     if not query:
         return {"results": []}
-    results = yahoo_search(query)
+    results = indian_listing_first(yahoo_search(RENAMED.get(query.lower(), query)))
     if results:
         cache_for(response, 86400)
     else:

@@ -22,11 +22,19 @@ def sanitize_json(data):
         return float(data)
     return data
 
-def get_benchmark_ticker(ticker: str) -> str:
-    upper = ticker.upper()
-    if upper.endswith(".NS") or upper.endswith(".BO"):
-        return "^NSEI"  # NIFTY 50
-    return "^GSPC"      # S&P 500
+# Each stock exchange's main index, so beta compares a share with its own market
+MARKET_INDEX = {
+    "NS": ("^NSEI", "NIFTY 50"), "BO": ("^NSEI", "NIFTY 50"), "L": ("^FTSE", "FTSE 100"), "DE": ("^GDAXI", "DAX"),
+    "PA": ("^FCHI", "CAC 40"), "AS": ("^AEX", "AEX"), "SW": ("^SSMI", "SMI"), "MI": ("FTSEMIB.MI", "FTSE MIB"),
+    "MC": ("^IBEX", "IBEX 35"), "T": ("^N225", "Nikkei 225"), "HK": ("^HSI", "Hang Seng"), "KS": ("^KS11", "KOSPI"),
+    "KQ": ("^KQ11", "KOSDAQ"), "TW": ("^TWII", "Taiwan Weighted"), "SS": ("000001.SS", "Shanghai Composite"),
+    "SZ": ("399001.SZ", "Shenzhen Component"), "TO": ("^GSPTSE", "S&P/TSX"), "AX": ("^AXJO", "S&P/ASX 200"),
+    "SA": ("^BVSP", "Bovespa"), "SI": ("^STI", "Straits Times"),
+}
+
+def get_benchmark(ticker: str) -> tuple:
+    suffix = ticker.upper().rpartition(".")[2] if "." in ticker else ""
+    return MARKET_INDEX.get(suffix, ("^GSPC", "S&P 500"))
 
 def get_risk_free_rate(ticker: str) -> float:
     upper = ticker.upper()
@@ -87,16 +95,21 @@ def fetch_reported_currency(ticker: str):
     return None
 
 
-def get_fx_rate(from_ccy: str, to_ccy: str):
-    """Units of to_ccy per 1 from_ccy, or None if unavailable."""
-    if from_ccy == to_ccy:
-        return 1.0
+def get_fx_history(from_ccy: str, to_ccy: str):
+    """Daily units of to_ccy per 1 from_ccy for the last 5 years, or None if unavailable."""
     try:
-        close = yf.Ticker(f"{from_ccy}{to_ccy}=X").history(period="5d")["Close"]
-        rate = float(close.dropna().iloc[-1])
-        return rate if rate > 0 else None
+        close = yf.Ticker(f"{from_ccy}{to_ccy}=X").history(period="5y")["Close"].dropna()
+        close.index = close.index.tz_localize(None)
+        close = close[close > 0]
+        return close if len(close) else None
     except Exception:
         return None
+
+
+def average_fx(history, end, days: int):
+    """Average rate over the period a statement covers, which is how companies themselves convert sales and profit."""
+    part = history[(history.index > end - pd.Timedelta(days=days)) & (history.index <= end)]
+    return float(part.mean()) if len(part) >= days * 0.5 else None
 
 
 def load_statement(ticker_obj, names):
@@ -227,7 +240,8 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
         # Yahoo tells us the reporting currency for each company, so nothing here is company-specific
         known_ccy = reported_currency or info.get("financialCurrency")
         stmt_ccy = known_ccy or home_ccy
-        fx = get_fx_rate(stmt_ccy, home_ccy)
+        history = None if stmt_ccy == home_ccy else get_fx_history(stmt_ccy, home_ccy)
+        fx = 1.0 if stmt_ccy == home_ccy else (float(history.iloc[-1]) if history is not None else None)
         shown_ccy = home_ccy if fx else stmt_ccy
         rate = fx or 1.0
         scale = 1e7 if shown_ccy == "INR" else 1e6
@@ -237,14 +251,17 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
             fundamentals["note"] = f"Yahoo didn't confirm which currency this company reports in. These amounts may not be in {home_ccy}, and P/E and P/B may be missing."
         elif stmt_ccy != home_ccy:
             fundamentals["note"] = (
-                f"This company reports in {stmt_ccy}. Figures are converted to {home_ccy} at today's rate ({fx:.4g})."
+                f"This company reports in {stmt_ccy}. Each period is converted to {home_ccy} at that period's average exchange rate."
                 if fx else f"This company reports in {stmt_ccy}, so figures are shown in {stmt_ccy}."
             )
 
-        def show(val):
-            return "--" if val is None else round(val * rate / scale, 2)
+        def shower(end, days):
+            """Turns one column of a statement into the shown currency and unit."""
+            r = (average_fx(history, pd.Timestamp(end), days) or rate) if history is not None else rate
+            return lambda val: "--" if val is None else round(val * r / scale, 2)
 
         for y in list(income.columns[:3]):
+            show = shower(y, 365)
             cfo = read_row(cashflow, CASH_FROM_OPS, y)
             capex = read_row(cashflow, CAPEX, y)
             fcf = read_row(cashflow, ["Free Cash Flow"], y)
@@ -262,6 +279,7 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
 
         quarters = load_statement(ticker_obj, ["quarterly_income_stmt", "quarterly_financials"])
         for q in (list(quarters.columns[:5]) if quarters is not None else []):
+            show = shower(q, 91)
             row = {
                 "period_end": f"{q:%Y-%m-%d}" if hasattr(q, "year") else "",
                 "revenue": show(read_revenue(quarters, q)),
@@ -288,7 +306,6 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
             pass
         shares = shares or info.get("sharesOutstanding")
         price = current_price / 100 if price_ccy == "GBp" else current_price
-        market_cap = shares * price / rate if (shares and price and fx and known_ccy) else None
 
         def number(key):
             try:
@@ -297,6 +314,10 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
             except (TypeError, ValueError):
                 return None
 
+        # Yahoo's own market value counts every share class; shares times price is the fallback
+        value = number("marketCap") or (shares * price if shares and price else None)
+        fundamentals["market_value"] = value
+        market_cap = value / rate if (value and fx and known_ccy) else None
         pe, pb = number("trailingPE"), number("priceToBook")
         if stmt_ccy != home_ccy:
             pb = None  # Yahoo mixes the two currencies in this one
@@ -312,8 +333,10 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
         })
         if pe is None:
             pe = own_pe
-        if pb is None and market_cap and equity and equity > 0:
-            pb = market_cap / equity
+        own_pb = market_cap / equity if (market_cap and equity and equity > 0) else None
+        # Yahoo's P/B is sometimes for a different share class (Berkshire showed 0). Trust the statements then.
+        if own_pb and (pb is None or not 0.4 <= pb / own_pb <= 2.5):
+            pb = own_pb
 
         m = fundamentals["multiples"]
         m["pe_ratio"] = round(pe, 2) if pe and pe > 0 else "--"
@@ -348,10 +371,13 @@ def last_six_months(df: pd.DataFrame) -> pd.DataFrame:
 
 def load_best_prices(ticker: str, period: str):
     """Prices plus a note. Yahoo's BSE history often has big gaps, so NSE prices are used when they are fuller."""
-    df = load_prices(yf.Ticker(ticker), period)
-    if ticker.endswith(".BO"):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        job = pool.submit(load_prices, yf.Ticker(ticker), period)
+        twin = pool.submit(load_prices, yf.Ticker(ticker[:-3] + ".NS"), period) if ticker.endswith(".BO") else None
+        df = job.result()
+    if twin:
         try:
-            nse = load_prices(yf.Ticker(ticker[:-3] + ".NS"), period)
+            nse = twin.result()
         except Exception:
             nse = pd.DataFrame()
         if len(nse) * 0.9 > len(df):
@@ -454,13 +480,14 @@ def fetch_owners(ticker: str) -> dict:
                     dates.append(pd.Timestamp(row["Date Reported"]))
     names.sort(key=lambda n: -n[1])
     source = "Yahoo Finance" + (f", reported {max(dates):%d %b %Y}" if dates else "")
-    return {"groups": groups, "names": names[:15], "source": source}
+    # For many companies outside the US, Yahoo only knows a few funds and misses far bigger owners
+    partial = bool(names) and sum(n[1] for n in names) < 0.25 * (institutions or 0)
+    return {"groups": groups, "names": names[:15], "source": source, "partial": partial}
 
 
 def fetch_equity_analytics(ticker: str) -> dict:
     clean_ticker = ticker.strip().upper()
-    benchmark_symbol = get_benchmark_ticker(clean_ticker)
-    benchmark_name = "NIFTY 50" if benchmark_symbol == "^NSEI" else "S&P 500"
+    benchmark_symbol, benchmark_name = get_benchmark(clean_ticker)
     rf_rate = get_risk_free_rate(clean_ticker)
 
     ticker_obj = yf.Ticker(clean_ticker)
@@ -493,10 +520,12 @@ def fetch_equity_analytics(ticker: str) -> dict:
     expected_days = max(len(bench_df), 100)
     if clean_ticker.endswith(".BO") and len(asset_df) < expected_days * 0.9:
         try:
-            nse_df = last_six_months(load_prices(yf.Ticker(clean_ticker[:-3] + ".NS"), "1y"))
+            nse_year = load_prices(yf.Ticker(clean_ticker[:-3] + ".NS"), "1y")
+            nse_df = last_six_months(nse_year)
         except Exception:
             nse_df = pd.DataFrame()
         if len(nse_df) > len(asset_df):
+            year_df = nse_year
             asset_df = nse_df
             price_note = "Yahoo's BSE prices for this company have gaps, so NSE prices are shown."
     if not price_note and 5 <= len(asset_df) < expected_days * 0.9:
@@ -543,7 +572,7 @@ def fetch_equity_analytics(ticker: str) -> dict:
     drawdown_series = (close_series - running_peak) / running_peak
     max_drawdown = round(float(drawdown_series.min() * 100), 2) if not drawdown_series.empty else 0.0
 
-    beta = 1.0
+    beta = None  # stays unknown if the index prices are missing
     if not bench_df.empty and len(bench_df) > 10:
         bench_close = bench_df["Close"].dropna()
         bench_returns = np.log(bench_close / bench_close.shift(1)).dropna()
@@ -558,7 +587,9 @@ def fetch_equity_analytics(ticker: str) -> dict:
     current_price = round(float(close_series.iloc[-1]), 2)
     cumulative_return = round(float(((close_series.iloc[-1] / close_series.iloc[0]) - 1) * 100), 2)
 
-    if beta > 1.2:
+    if beta is None:
+        beta_desc = f"Yahoo has no {benchmark_name} prices right now, so this can't be measured."
+    elif beta > 1.2:
         beta_desc = f"Moves much more wildly than the market ({benchmark_name}). If the market moves 1%, this stock tends to swing by about {beta}%."
     elif beta < 0.8:
         beta_desc = f"Much calmer than the general market ({benchmark_name}). It doesn't jump as high during rallies, but it also doesn't fall as hard during market crashes."
@@ -583,8 +614,8 @@ def fetch_equity_analytics(ticker: str) -> dict:
         },
         {
             "topic": f"Beta (Market Reactivity vs {benchmark_name})",
-            "badge": f"{beta}x Pace",
-            "badge_color": "rose" if beta > 1.2 else ("emerald" if beta < 0.8 else "sky"),
+            "badge": "n/a" if beta is None else f"{beta}x Pace",
+            "badge_color": "sky" if beta is None else "rose" if beta > 1.2 else ("emerald" if beta < 0.8 else "sky"),
             "text": beta_desc
         },
         {
@@ -603,11 +634,14 @@ def fetch_equity_analytics(ticker: str) -> dict:
 
     fundamentals = extract_financial_statements(ticker_obj, current_price=current_price, reported_currency=currency_job.result())
 
+    facts = fetch_company_facts(ticker_obj, year_df)
+    facts["market_cap"] = facts["market_cap"] or fundamentals.pop("market_value", None)
+
     payload = {
         "symbol": clean_ticker,
         "benchmark": benchmark_symbol,
         "benchmark_name": benchmark_name,
-        "facts": fetch_company_facts(ticker_obj, year_df),
+        "facts": facts,
         "metrics": {
             "current_price": current_price,
             "warnings": ([price_note] if price_note else []) + check_prices(close_series) + fundamentals["warnings"],
