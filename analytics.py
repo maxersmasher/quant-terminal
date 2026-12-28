@@ -204,6 +204,7 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
     fundamentals = {
         "multiples": {k: "--" for k in ("pe_ratio", "pb_ratio", "roe", "debt_to_equity", "operating_margin", "profit_margin")},
         "annual_trend": [],
+        "quarterly_trend": [],
         "unit": "",
         "note": "",
         "warnings": [],
@@ -251,12 +252,24 @@ def extract_financial_statements(ticker_obj, current_price: float = 0.0, reporte
                 fcf = cfo - abs(capex)
             fundamentals["annual_trend"].append({
                 "year": str(y.year) if hasattr(y, "year") else str(y)[:4],
+                "period_end": f"{y:%Y-%m-%d}" if hasattr(y, "year") else "",
                 "revenue": show(read_revenue(income, y)),
                 "operating_income": show(read_row(income, OPERATING_PROFIT, y)),
                 "net_income": show(read_row(income, NET_PROFIT, y)),
                 "cfo": show(cfo),
                 "fcf": show(fcf),
             })
+
+        quarters = load_statement(ticker_obj, ["quarterly_income_stmt", "quarterly_financials"])
+        for q in (list(quarters.columns[:5]) if quarters is not None else []):
+            row = {
+                "period_end": f"{q:%Y-%m-%d}" if hasattr(q, "year") else "",
+                "revenue": show(read_revenue(quarters, q)),
+                "operating_income": show(read_row(quarters, OPERATING_PROFIT, q)),
+                "net_income": show(read_row(quarters, NET_PROFIT, q)),
+            }
+            if row["revenue"] != "--" or row["net_income"] != "--":
+                fundamentals["quarterly_trend"].append(row)
 
         # --- ratios, from the latest full year ---
         col = income.columns[0]
@@ -328,7 +341,123 @@ def load_prices(ticker_obj, period: str) -> pd.DataFrame:
     return df
 
 
-def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
+def last_six_months(df: pd.DataFrame) -> pd.DataFrame:
+    """The six months up to the latest price we have."""
+    return df if df.empty else df[df.index >= df.index[-1] - pd.DateOffset(months=6)]
+
+
+def load_best_prices(ticker: str, period: str):
+    """Prices plus a note. Yahoo's BSE history often has big gaps, so NSE prices are used when they are fuller."""
+    df = load_prices(yf.Ticker(ticker), period)
+    if ticker.endswith(".BO"):
+        try:
+            nse = load_prices(yf.Ticker(ticker[:-3] + ".NS"), period)
+        except Exception:
+            nse = pd.DataFrame()
+        if len(nse) * 0.9 > len(df):
+            return nse, "Yahoo's BSE prices for this company have gaps, so NSE prices are shown."
+    return df, ""
+
+
+def fetch_prices(ticker: str, period: str) -> dict:
+    """Just the daily prices, as short lists. Used by the home screen and the 1Y and 5Y charts."""
+    clean = ticker.strip().upper()
+    # Six months is cut from the one-year prices, exactly like the ratios, so chart and numbers cover the same days
+    df, note = load_best_prices(clean, "1y" if period == "6mo" else period)
+    if period == "6mo":
+        df = last_six_months(df)
+    if len(df) < 5:
+        raise LookupError(f"Yahoo has no recent prices for {clean}.")
+    col = lambda name: [round(float(v), 2) for v in df[name]]
+    return {
+        "symbol": clean,
+        "currency": get_price_currency(yf.Ticker(clean), clean),
+        "note": note,
+        "t": [f"{d:%Y-%m-%d}" for d in df.index],
+        "o": col("Open"), "h": col("High"), "l": col("Low"), "c": col("Close"),
+        "v": [int(v) if np.isfinite(v) else 0 for v in df["Volume"]],
+    }
+
+
+def clean_number(value, digits=2):
+    try:
+        value = float(value)
+        return round(value, digits) if np.isfinite(value) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_company_facts(ticker_obj, year_prices: pd.DataFrame) -> dict:
+    """Extra facts for the Pro report. Anything Yahoo doesn't have is None, never a guess."""
+    try:
+        info = ticker_obj.info or {}
+    except Exception:
+        info = {}
+    facts = {
+        "name": info.get("longName") or info.get("shortName"),
+        "exchange": info.get("fullExchangeName") or info.get("exchange"),
+        "sector": info.get("sector"),
+        "industry": info.get("industry"),
+        "market_cap": clean_number(info.get("marketCap"), 0),
+        "ev_to_ebitda": None,
+        "current_ratio": clean_number(info.get("currentRatio")),
+        "week52_high": clean_number(info.get("fiftyTwoWeekHigh")),
+        "week52_low": clean_number(info.get("fiftyTwoWeekLow")),
+        "dividend_yield": None,
+    }
+    # Yahoo mixes currencies in EV/EBITDA when a company reports in a different one
+    if info.get("financialCurrency") and info.get("financialCurrency") == info.get("currency"):
+        ev = clean_number(info.get("enterpriseToEbitda"))
+        facts["ev_to_ebitda"] = ev if ev and ev > 0 else None
+    # Dividends actually paid in the last year, divided by the price now
+    if "Dividends" in year_prices and len(year_prices) > 200:
+        facts["dividend_yield"] = clean_number(year_prices["Dividends"].sum() / year_prices["Close"].iloc[-1] * 100)
+    return facts
+
+
+def fetch_owners(ticker: str) -> dict:
+    """Who owns the company, as far as Yahoo knows. Percentages are 0 to 100."""
+    t = yf.Ticker(ticker.strip().upper())
+
+    def table(name):
+        try:
+            df = getattr(t, name)
+            return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        except Exception:
+            return pd.DataFrame()
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        major, inst, funds = pool.map(table, ("major_holders", "institutional_holders", "mutualfund_holders"))
+
+    def share(key):
+        try:
+            v = float(major.loc[key].iloc[0]) * 100
+            return v if 0 <= v <= 100 else None
+        except Exception:
+            return None
+
+    insiders, institutions = share("insidersPercentHeld"), share("institutionsPercentHeld")
+    groups = []
+    if insiders is not None and institutions is not None and insiders + institutions <= 100.5:
+        groups = [["Promoters and insiders", round(insiders, 2)], ["Institutions", round(institutions, 2)],
+                  ["", 0], ["Everyone else", round(max(0.0, 100 - insiders - institutions), 2)]]
+    names, dates = [], []
+    # Funds are often already counted inside the big institutions, so they are only used when there is nothing else
+    for df in (inst, funds):
+        if names or df.empty or "Holder" not in df or "pctHeld" not in df:
+            continue
+        for _, row in df.iterrows():
+            pct = clean_number(row["pctHeld"] * 100 if pd.notnull(row["pctHeld"]) else None)
+            if pct and 0 < pct <= 100:
+                names.append([str(row["Holder"]), pct, 1])
+                if "Date Reported" in df and pd.notnull(row["Date Reported"]):
+                    dates.append(pd.Timestamp(row["Date Reported"]))
+    names.sort(key=lambda n: -n[1])
+    source = "Yahoo Finance" + (f", reported {max(dates):%d %b %Y}" if dates else "")
+    return {"groups": groups, "names": names[:15], "source": source}
+
+
+def fetch_equity_analytics(ticker: str) -> dict:
     clean_ticker = ticker.strip().upper()
     benchmark_symbol = get_benchmark_ticker(clean_ticker)
     benchmark_name = "NIFTY 50" if benchmark_symbol == "^NSEI" else "S&P 500"
@@ -343,18 +472,19 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
             return None
 
     # Ask Yahoo for everything at the same time instead of one thing after another
-    with ThreadPoolExecutor(max_workers=7) as pool:
-        asset_job = pool.submit(load_prices, ticker_obj, period)
-        bench_job = pool.submit(load_prices, yf.Ticker(benchmark_symbol), period)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        asset_job = pool.submit(load_prices, ticker_obj, "1y")
+        bench_job = pool.submit(load_prices, yf.Ticker(benchmark_symbol), "1y")
         currency_job = pool.submit(fetch_reported_currency, clean_ticker)
-        for name in ("income_stmt", "cash_flow", "balance_sheet", "info"):
+        for name in ("income_stmt", "cash_flow", "balance_sheet", "quarterly_income_stmt", "info"):
             pool.submit(warm, name)
         try:
-            asset_df = asset_job.result()
+            year_df = asset_job.result()
+            asset_df = last_six_months(year_df)
         except Exception as e:
             raise ValueError(f"Failed downloading data for {clean_ticker}: {str(e)}")
         try:
-            bench_df = bench_job.result()
+            bench_df = last_six_months(bench_job.result())
         except Exception:
             bench_df = pd.DataFrame()
 
@@ -363,7 +493,7 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
     expected_days = max(len(bench_df), 100)
     if clean_ticker.endswith(".BO") and len(asset_df) < expected_days * 0.9:
         try:
-            nse_df = load_prices(yf.Ticker(clean_ticker[:-3] + ".NS"), period)
+            nse_df = last_six_months(load_prices(yf.Ticker(clean_ticker[:-3] + ".NS"), "1y"))
         except Exception:
             nse_df = pd.DataFrame()
         if len(nse_df) > len(asset_df):
@@ -476,6 +606,8 @@ def fetch_equity_analytics(ticker: str, period: str = "6mo") -> dict:
     payload = {
         "symbol": clean_ticker,
         "benchmark": benchmark_symbol,
+        "benchmark_name": benchmark_name,
+        "facts": fetch_company_facts(ticker_obj, year_df),
         "metrics": {
             "current_price": current_price,
             "warnings": ([price_note] if price_note else []) + check_prices(close_series) + fundamentals["warnings"],

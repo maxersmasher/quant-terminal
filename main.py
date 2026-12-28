@@ -1,18 +1,35 @@
+import json
 import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response as RawResponse
 from fastapi.middleware.cors import CORSMiddleware
 import requests
 import yfinance as yf
 from pathlib import Path
-from analytics import fetch_equity_analytics
+from analytics import fetch_equity_analytics, fetch_owners, fetch_prices
 
 # Vercel's disk is read-only except /tmp, so yfinance's small cache files go there
 yf.set_tz_cache_location("/tmp/yfinance")
 
-PAGE = (Path(__file__).parent / "index.html").read_text(encoding="utf-8")
+HERE = Path(__file__).parent
+PAGE = (HERE / "index.html").read_text(encoding="utf-8")
+
+# The only files the site hands out, with their types
+FILES = {
+    "app.js": "text/javascript",
+    "world.js": "text/javascript",
+    "three.js": "text/javascript",
+    "style.css": "text/css",
+    "scenes.json": "application/json",
+    "font-latin.woff2": "font/woff2",
+    "font-ext.woff2": "font/woff2",
+}
+
+# Owners copied from the companies' own quarterly filings. Add a company here and its names appear on the site.
+# Every other company falls back to Yahoo.
+FILINGS = json.loads((HERE / "owners.json").read_text(encoding="utf-8"))
 
 
 def cache_for(response: Response, seconds: int, stale: int = 0):
@@ -20,7 +37,7 @@ def cache_for(response: Response, seconds: int, stale: int = 0):
     response.headers["Cache-Control"] = f"public, max-age=0, s-maxage={seconds}, stale-while-revalidate={stale}"
 
 
-app = FastAPI(title="Quant Market Terminal Backend", version="2.0.0")
+app = FastAPI(title="Quant Market Terminal Backend", version="3.0.0")
 
 # Explicit wildcard CORS configuration
 app.add_middleware(
@@ -62,6 +79,36 @@ POPULAR_STOCKS = [
 def home(response: Response):
     cache_for(response, 3600, 86400)
     return PAGE
+
+@app.get("/files/{name}")
+def site_file(name: str):
+    if name not in FILES:
+        raise HTTPException(404, "No such file")
+    # The page asks for app.js?v=..., so a new version always gets a new address
+    headers = {"Cache-Control": "public, max-age=86400, s-maxage=31536000"}
+    return RawResponse((HERE / name).read_bytes(), media_type=FILES[name], headers=headers)
+
+@app.get("/api/prices/{symbol}")
+def get_prices(symbol: str, response: Response, range: str = "6mo"):
+    if range not in ("6mo", "1y", "5y"):
+        raise HTTPException(400, "Use 6mo, 1y or 5y")
+    try:
+        data = fetch_prices(symbol, range)
+    except LookupError as e:
+        raise HTTPException(404, str(e))
+    cache_for(response, 900 if range == "6mo" else 3600, 3600)
+    return data
+
+@app.get("/api/owners/{symbol}")
+def get_owners(symbol: str, response: Response):
+    key = symbol.strip().upper()
+    filing = FILINGS.get(key) or (FILINGS.get(key[:-3] + ".NS") if key.endswith(".BO") else None)
+    if filing:
+        cache_for(response, 86400)
+        return filing
+    data = fetch_owners(key)
+    cache_for(response, 86400 if data["groups"] or data["names"] else 600)
+    return data
 
 @app.get("/api/health")
 def health():
@@ -116,7 +163,10 @@ def search_stocks(response: Response, q: str = ""):
 
 @app.get("/api/analytics/{symbol}")
 def get_analytics(symbol: str, response: Response):
-    data = fetch_equity_analytics(symbol, period="6mo")
+    try:
+        data = fetch_equity_analytics(symbol)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
     # Keep a full answer for 15 minutes, but retry soon if Yahoo left the statements out
     if data["metrics"]["fundamentals"]["annual_trend"]:
         cache_for(response, 900, 3600)

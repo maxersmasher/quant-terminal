@@ -1,0 +1,87 @@
+{
+ "TMPV.NS": {
+  "source": "Company filing, 30 June 2026",
+  "link": "https://tata.cars/content/dam/tml/pv/investors/2026/shareholder-information/shareholding-pattern/tmpvl-regulation.pdf",
+  "groups": [
+   ["Promoters", 42.51],
+   ["Indian institutions", 17.23],
+   ["Foreign institutions", 17.11],
+   ["Everyone else", 23.15]
+  ],
+  "names": [
+   ["Tata Sons", 40.14, 0],
+   ["Life Insurance Corporation of India", 4.75, 1],
+   ["ICICI Prudential Value Fund", 2.86, 1],
+   ["SBI Nifty 50 ETF", 2.27, 1],
+   ["Tata Industries", 1.96, 0],
+   ["Rekha Jhunjhunwala", 1.33, 3],
+   ["Tata Investment Corporation", 0.3, 0],
+   ["Ewart Investments", 0.09, 0],
+   ["Tata Power", 0.01, 0]
+  ]
+ },
+ "RELIANCE.NS": {
+  "source": "Names from the company filing, group totals from Screener, 30 September 2026",
+  "link": "https://www.ril.com/sites/default/files/2026-10/SHP30092026.pdf",
+  "groups": [
+   ["Promoters", 50.44],
+   ["Indian institutions", 21.62],
+   ["Foreign institutions", 16.67],
+   ["Everyone else", 11.27]
+  ],
+  "names": [
+   ["Srichakra Commercials LLP", 11.11, 0],
+   ["Devarshi Commercials LLP", 8.2, 0],
+   ["Karuna Commercials LLP", 8.2, 0],
+   ["Tattvam Enterprises LLP", 8.2, 0],
+   ["Life Insurance Corporation of India", 7.11, 1],
+   ["Reliance Industries Holding", 4.57, 0],
+   ["Reliance Industrial Investments and Holdings", 3.62, 0],
+   ["Reliance Services and Holdings", 2.58, 0],
+   ["SBI Mutual Funds", 2.54, 1],
+   ["Samarjit Enterprises LLP", 1.87, 0],
+   ["ICICI Prudential Mutual Funds", 1.85, 1],
+   ["NPS Trust", 1.62, 1],
+   ["Sikka Ports & Terminals", 0.53, 0],
+   ["K D Ambani", 0.24, 0],
+   ["Mukesh D Ambani", 0.12, 0],
+   ["Nita M Ambani", 0.12, 0],
+   ["Isha M Ambani", 0.12, 0],
+   ["Akash M Ambani", 0.12, 0],
+   ["Anant M Ambani", 0.12, 0]
+  ]
+ },
+ "INFY.NS": {
+  "source": "Company filing, 30 June 2026",
+  "link": "https://www.infosys.com/investors/reports-filings/quarterly-results/documents/share-holding/clause35-june30-2026.pdf",
+  "groups": [
+   ["Promoters", 13.82],
+   ["Indian institutions", 42.96],
+   ["Foreign institutions", 27.09],
+   ["Everyone else", 16.13]
+  ],
+  "names": [
+   ["Life Insurance Corporation of India", 11.73, 1],
+   ["ICICI Prudential Mutual Fund", 4.92, 1],
+   ["SBI Mutual Fund", 4.37, 1],
+   ["National Pension System Trust", 3.2, 1],
+   ["Sudha Gopalakrishnan", 2.55, 0],
+   ["Nippon Life India", 2.2, 1],
+   ["HDFC Mutual Fund", 1.89, 1],
+   ["UTI Mutual Fund", 1.73, 1],
+   ["Rohan Murty", 1.63, 0],
+   ["Vanguard Total International Stock Index Fund", 1.33, 2],
+   ["SBI Life Insurance", 1.31, 1],
+   ["Vanguard Emerging Markets Stock Index Fund", 1.26, 2],
+   ["Parag Parikh Mutual Fund", 1.13, 1],
+   ["Nandan M Nilekani", 1.09, 0],
+   ["Akshata Murty", 1.04, 0],
+   ["Asha Dinesh", 1.03, 0],
+   ["Rohini Nilekani", 0.92, 0],
+   ["Sudha N Murty", 0.92, 0],
+   ["Dinesh Krishnaswamy", 0.87, 0],
+   ["S Gopalakrishnan", 0.85, 0],
+   ["Narayana Murthy", 0.4, 0]
+  ]
+ }
+}
